@@ -5,6 +5,10 @@
 (define-constant err-unauthorized (err u103))
 (define-constant err-invalid-data (err u104))
 (define-constant err-insufficient-payment (err u105))
+(define-constant err-invalid-rating (err u106))
+(define-constant err-already-rated (err u107))
+(define-constant err-no-data-access (err u108))
+(define-constant err-cannot-rate-own-flight (err u109))
 
 (define-data-var next-flight-id uint u1)
 (define-data-var next-operator-id uint u1)
@@ -68,6 +72,22 @@
     }
 )
 
+(define-map flight-ratings
+    {rater: principal, flight-id: uint}
+    {
+        rating: uint,
+        timestamp: uint
+    }
+)
+
+(define-map operator-reputation
+    principal
+    {
+        total-rating: uint,
+        rating-count: uint
+    }
+)
+
 (define-read-only (get-contract-info)
     {
         next-flight-id: (var-get next-flight-id),
@@ -124,6 +144,31 @@
           {target-operator: operator-id, count: u0, current-id: u1})
 )
 
+(define-read-only (get-operator-reputation (operator principal))
+    (let ((rep (default-to {total-rating: u0, rating-count: u0}
+                           (map-get? operator-reputation operator)))
+          (count (get rating-count rep)))
+        (if (> count u0)
+            {
+                average-rating: (/ (get total-rating rep) count),
+                total-ratings: count
+            }
+            {
+                average-rating: u0,
+                total-ratings: u0
+            }
+        )
+    )
+)
+
+(define-read-only (get-flight-rating (rater principal) (flight-id uint))
+    (map-get? flight-ratings {rater: rater, flight-id: flight-id})
+)
+
+(define-read-only (has-user-rated (rater principal) (flight-id uint))
+    (is-some (map-get? flight-ratings {rater: rater, flight-id: flight-id}))
+)
+
 (define-private (check-operator-flight (item uint) (data {target-operator: uint, count: uint, current-id: uint}))
     (let ((flight (map-get? flights (get current-id data))))
         (merge data {
@@ -133,6 +178,40 @@
                       (get count data)),
             current-id: (+ (get current-id data) u1)
         })
+    )
+)
+
+(define-private (user-has-data-access (user principal) (flight-id uint))
+    (is-some (map-get? data-access-log {buyer: user, flight-id: flight-id}))
+)
+
+(define-private (update-operator-reputation (operator-address principal) (new-rating uint))
+    (let ((current-rep (default-to {total-rating: u0, rating-count: u0}
+                                   (map-get? operator-reputation operator-address))))
+        (map-set operator-reputation operator-address {
+            total-rating: (+ (get total-rating current-rep) new-rating),
+            rating-count: (+ (get rating-count current-rep) u1)
+        })
+    )
+)
+
+(define-public (rate-flight (flight-id uint) (rating uint))
+    (let ((flight (unwrap! (map-get? flights flight-id) err-not-found))
+          (operator-address (get address (unwrap! (map-get? operators (get operator-id flight)) err-not-found)))
+          (rating-key {rater: tx-sender, flight-id: flight-id}))
+        (asserts! (not (var-get contract-paused)) err-unauthorized)
+        (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-rating)
+        (asserts! (not (is-eq tx-sender operator-address)) err-cannot-rate-own-flight)
+        (asserts! (user-has-data-access tx-sender flight-id) err-no-data-access)
+        (asserts! (is-none (map-get? flight-ratings rating-key)) err-already-rated)
+        
+        (map-set flight-ratings rating-key {
+            rating: rating,
+            timestamp: block-height
+        })
+        
+        (update-operator-reputation operator-address rating)
+        (ok true)
     )
 )
 
