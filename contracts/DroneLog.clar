@@ -9,14 +9,22 @@
 (define-constant err-already-rated (err u107))
 (define-constant err-no-data-access (err u108))
 (define-constant err-cannot-rate-own-flight (err u109))
+(define-constant err-batch-not-found (err u400))
+(define-constant err-batch-already-finalized (err u401))
+(define-constant err-invalid-merkle-root (err u402))
+(define-constant err-batch-empty (err u403))
+(define-constant err-batch-full (err u404))
+(define-constant err-batch-not-finalized (err u405))
+(define-constant max-batch-size u100)
 
 (define-data-var next-flight-id uint u1)
 (define-data-var next-operator-id uint u1)
 (define-data-var registration-fee uint u1000000)
 (define-data-var data-access-fee uint u500000)
 (define-data-var contract-paused bool false)
+(define-data-var batch-counter uint u0)
 
-(define-map operators 
+(define-map operators
     uint 
     {
         address: principal,
@@ -86,6 +94,27 @@
         total-rating: uint,
         rating-count: uint
     }
+)
+
+(define-map flight-batches
+    uint
+    {
+        creator: principal,
+        created-at: uint,
+        merkle-root: (buff 32),
+        flight-count: uint,
+        is-finalized: bool
+    }
+)
+
+(define-map batch-flights
+    {batch-id: uint, index: uint}
+    {flight-id: uint}
+)
+
+(define-map merkle-roots
+    (buff 32)
+    {batch-id: uint, verified: bool}
 )
 
 (define-read-only (get-contract-info)
@@ -167,6 +196,22 @@
 
 (define-read-only (has-user-rated (rater principal) (flight-id uint))
     (is-some (map-get? flight-ratings {rater: rater, flight-id: flight-id}))
+)
+
+(define-read-only (get-batch-info (batch-id uint))
+    (map-get? flight-batches batch-id)
+)
+
+(define-read-only (get-batch-flights (batch-id uint) (index uint))
+    (map-get? batch-flights {batch-id: batch-id, index: index})
+)
+
+(define-read-only (get-batch-by-merkle-root (root (buff 32)))
+    (map-get? merkle-roots root)
+)
+
+(define-read-only (get-current-batch-id)
+    (var-get batch-counter)
 )
 
 (define-private (check-operator-flight (item uint) (data {target-operator: uint, count: uint, current-id: uint}))
@@ -395,5 +440,82 @@
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
         (var-set contract-paused false)
         (ok true)
+    )
+)
+
+(define-public (create-flight-batch)
+    (let ((batch-id (+ (var-get batch-counter) u1)))
+        (asserts! (not (var-get contract-paused)) err-unauthorized)
+        (asserts! (is-some (map-get? operator-by-address tx-sender)) err-unauthorized)
+        
+        (map-set flight-batches batch-id {
+            creator: tx-sender,
+            created-at: block-height,
+            merkle-root: 0x0000000000000000000000000000000000000000000000000000000000000000,
+            flight-count: u0,
+            is-finalized: false
+        })
+        
+        (var-set batch-counter batch-id)
+        (ok batch-id)
+    )
+)
+
+(define-public (add-flight-to-batch (batch-id uint) (flight-id uint))
+    (let (
+            (batch (unwrap! (map-get? flight-batches batch-id) err-batch-not-found))
+            (flight (unwrap! (map-get? flights flight-id) err-not-found))
+            (current-count (get flight-count batch))
+        )
+        (asserts! (not (var-get contract-paused)) err-unauthorized)
+        (asserts! (is-eq tx-sender (get creator batch)) err-unauthorized)
+        (asserts! (not (get is-finalized batch)) err-batch-already-finalized)
+        (asserts! (< current-count max-batch-size) err-batch-full)
+        
+        (map-set batch-flights
+            {batch-id: batch-id, index: current-count}
+            {flight-id: flight-id}
+        )
+        
+        (map-set flight-batches batch-id
+            (merge batch {flight-count: (+ current-count u1)})
+        )
+        
+        (ok true)
+    )
+)
+
+(define-public (generate-batch-merkle-root (batch-id uint) (computed-root (buff 32)))
+    (let ((batch (unwrap! (map-get? flight-batches batch-id) err-batch-not-found)))
+        (asserts! (not (var-get contract-paused)) err-unauthorized)
+        (asserts! (is-eq tx-sender (get creator batch)) err-unauthorized)
+        (asserts! (not (get is-finalized batch)) err-batch-already-finalized)
+        (asserts! (> (get flight-count batch) u0) err-batch-empty)
+        
+        (map-set flight-batches batch-id
+            (merge batch {
+                merkle-root: computed-root,
+                is-finalized: true
+            })
+        )
+        
+        (map-set merkle-roots computed-root
+            {batch-id: batch-id, verified: true}
+        )
+        
+        (ok computed-root)
+    )
+)
+
+(define-public (verify-batch-merkle-root (batch-id uint) (provided-root (buff 32)))
+    (let (
+            (batch (unwrap! (map-get? flight-batches batch-id) err-batch-not-found))
+            (stored-root (get merkle-root batch))
+        )
+        (asserts! (get is-finalized batch) err-batch-not-finalized)
+        (if (is-eq stored-root provided-root)
+            (ok true)
+            (ok false)
+        )
     )
 )
